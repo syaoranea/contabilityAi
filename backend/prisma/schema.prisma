@@ -1,0 +1,494 @@
+// This is your Prisma schema file
+// Learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────
+// Multi-tenant
+// ─────────────────────────────────────────────────────────
+
+model Tenant {
+  id        String   @id @default(uuid())
+  slug      String   @unique // ex: escritorioabc
+  name      String
+  status    TenantStatus @default(ACTIVE)
+  planId    String?
+  plan      Plan?    @relation(fields: [planId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users         User[]
+  subscriptions Subscription[]
+  invoices      Invoice[]
+  auditLogs     AuditLog[]
+
+  @@map("tenants")
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  CANCELLED
+}
+
+model Plan {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  price       Decimal  @db.Decimal(10, 2)
+  billingType BillingType
+  maxClients  Int?
+  features    Json     @default("{}")
+  limits      Json     @default("{}")
+  createdAt   DateTime @default(now())
+
+  tenants       Tenant[]
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+enum BillingType {
+  MONTHLY
+  ANNUAL
+  PER_DECLARATION
+}
+
+model Subscription {
+  id                  String             @id @default(uuid())
+  tenantId            String
+  tenant              Tenant             @relation(fields: [tenantId], references: [id])
+  planId              String
+  plan                Plan               @relation(fields: [planId], references: [id])
+  stripeSubscriptionId String?           @unique
+  mpSubscriptionId    String?            @unique
+  status              SubscriptionStatus @default(ACTIVE)
+  currentPeriodStart  DateTime
+  currentPeriodEnd    DateTime
+  cancelledAt         DateTime?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  @@map("subscriptions")
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  TRIALING
+}
+
+// ─────────────────────────────────────────────────────────
+// Usuários
+// ─────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id @default(uuid())
+  tenantId      String
+  tenant        Tenant    @relation(fields: [tenantId], references: [id])
+  email         String
+  passwordHash  String?
+  googleId      String?
+  role          UserRole  @default(CLIENT_PF)
+  twoFactorSecret String?
+  twoFactorEnabled Boolean @default(false)
+  twoFactorBackupCodes String[] @default([])
+  cpfEncrypted  String?
+  name          String
+  phone         String?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastLoginAt   DateTime?
+
+  pfProfile        PfProfile?
+  pjCompanies      PjCompany[]       @relation("ClientCompanies")
+  accountantClients PjCompany[]      @relation("AccountantCompanies")
+  declarations     IrpfDeclaration[] @relation("ClientDeclarations")
+  assignedDeclarations IrpfDeclaration[] @relation("AccountantDeclarations")
+  documents        Document[]
+  invoices         Invoice[]
+  lgpdConsents     LgpdConsent[]
+  dataRequests     DataRequest[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+
+  @@unique([tenantId, email])
+  @@map("users")
+}
+
+enum UserRole {
+  ADMIN
+  ACCOUNTANT
+  CLIENT_PF
+  CLIENT_PJ
+}
+
+// ─────────────────────────────────────────────────────────
+// Pessoa Física
+// ─────────────────────────────────────────────────────────
+
+model PfProfile {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  user        User     @relation(fields: [userId], references: [id])
+  cpfEncrypted String
+  rg          String?
+  birthDate   DateTime?
+  dependents  Json     @default("[]") // [{nome, cpf, parentesco, nascimento}]
+  bankAccount Json?    // {banco, agencia, conta, tipo}
+  address     Json?    // {cep, logradouro, numero, complemento, bairro, cidade, uf}
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  declarations IrpfDeclaration[]
+
+  @@map("pf_profiles")
+}
+
+// ─────────────────────────────────────────────────────────
+// Declaração IRPF
+// ─────────────────────────────────────────────────────────
+
+model IrpfDeclaration {
+  id                  String              @id @default(uuid())
+  pfProfileId         String
+  pfProfile           PfProfile           @relation(fields: [pfProfileId], references: [id])
+  clientId            String
+  client              User                @relation("ClientDeclarations", fields: [clientId], references: [id])
+  assignedAccountantId String?
+  assignedAccountant  User?               @relation("AccountantDeclarations", fields: [assignedAccountantId], references: [id])
+  fiscalYear          Int
+  status              DeclarationStatus   @default(DRAFT)
+  declarationType     DeclarationType     @default(COMPLETE)
+  estimatedRefund     Decimal?            @db.Decimal(12, 2)
+  estimatedPayable    Decimal?            @db.Decimal(12, 2)
+  receiptUrl          String?
+  transmissionCode    String?
+  notes               String?
+  accountantNotes     String?
+  submittedAt         DateTime?
+  approvedAt          DateTime?
+  signedAt            DateTime?
+  transmittedAt       DateTime?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  incomes    IrpfIncome[]
+  deductions IrpfDeduction[]
+  documents  Document[]      @relation("DeclarationDocuments")
+
+  @@unique([pfProfileId, fiscalYear])
+  @@map("irpf_declarations")
+}
+
+enum DeclarationStatus {
+  DRAFT
+  PENDING_DOCS
+  IN_REVIEW
+  CHANGES_REQUESTED
+  APPROVED
+  TRANSMITTED
+  RECTIFIED
+}
+
+enum DeclarationType {
+  SIMPLIFIED // Desconto padrão
+  COMPLETE   // Deduções reais
+}
+
+model IrpfIncome {
+  id            String          @id @default(uuid())
+  declarationId String
+  declaration   IrpfDeclaration @relation(fields: [declarationId], references: [id], onDelete: Cascade)
+  sourceType    IncomeSourceType
+  payerName     String?
+  payerCnpj     String?
+  grossAmount   Decimal         @db.Decimal(12, 2)
+  inss          Decimal         @default(0) @db.Decimal(12, 2)
+  irrf          Decimal         @default(0) @db.Decimal(12, 2)
+  createdAt     DateTime        @default(now())
+
+  @@map("irpf_incomes")
+}
+
+enum IncomeSourceType {
+  EMPLOYMENT        // Empregado CLT
+  SELF_EMPLOYED     // Autônomo / RPA
+  RENTAL            // Aluguéis
+  INVESTMENT        // Rendimentos financeiros
+  PENSION           // Aposentadoria
+  FREELANCE         // Pessoa Jurídica (pró-labore)
+  OTHER
+}
+
+model IrpfDeduction {
+  id            String          @id @default(uuid())
+  declarationId String
+  declaration   IrpfDeclaration @relation(fields: [declarationId], references: [id], onDelete: Cascade)
+  category      DeductionCategory
+  amount        Decimal         @db.Decimal(12, 2)
+  description   String?
+  beneficiaryName String?
+  beneficiaryCpf  String?
+  createdAt     DateTime        @default(now())
+
+  @@map("irpf_deductions")
+}
+
+enum DeductionCategory {
+  HEALTH        // Saúde (sem teto)
+  EDUCATION     // Educação (teto anual)
+  DEPENDENT     // Dependentes (por cabeça)
+  PENSION       // Previdência privada (PGBL)
+  OFFICIAL_PENSION // Previdência oficial (INSS)
+  DONATION      // Doações incentivadas
+  ALIMONY       // Pensão alimentícia (judicial)
+  BOOK          // Livro-caixa
+}
+
+// ─────────────────────────────────────────────────────────
+// Pessoa Jurídica
+// ─────────────────────────────────────────────────────────
+
+model PjCompany {
+  id                    String          @id @default(uuid())
+  clientId              String
+  client                User            @relation("ClientCompanies", fields: [clientId], references: [id])
+  responsibleAccountantId String?
+  responsibleAccountant User?           @relation("AccountantCompanies", fields: [responsibleAccountantId], references: [id])
+  cnpjEncrypted         String
+  razaoSocial           String
+  nomeFantasia          String?
+  taxRegime             TaxRegime
+  cnae                  String?
+  foundedAt             DateTime?
+  isActive              Boolean         @default(true)
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+
+  obligations IrpjObligation[]
+  documents   Document[]
+
+  @@map("pj_companies")
+}
+
+enum TaxRegime {
+  SIMPLES_NACIONAL
+  LUCRO_PRESUMIDO
+  LUCRO_REAL
+  MEI
+}
+
+model IrpjObligation {
+  id           String              @id @default(uuid())
+  companyId    String
+  company      PjCompany           @relation(fields: [companyId], references: [id])
+  type         ObligationType
+  competencia  String              // YYYY-MM
+  dueDate      DateTime
+  status       ObligationStatus    @default(PENDING)
+  value        Decimal?            @db.Decimal(14, 2)
+  penaltyValue Decimal?            @db.Decimal(14, 2)
+  paymentDate  DateTime?
+  darfCode     String?
+  notes        String?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  @@map("irpj_obligations")
+}
+
+enum ObligationType {
+  IRPJ
+  CSLL
+  PIS
+  COFINS
+  ISS
+  ICMS
+  DAS      // Simples Nacional
+  ECF
+  ECD
+  SPED_FISCAL
+  DCTF
+  OTHER
+}
+
+enum ObligationStatus {
+  PENDING
+  PAID
+  OVERDUE
+  EXEMPTED
+}
+
+// ─────────────────────────────────────────────────────────
+// Documentos
+// ─────────────────────────────────────────────────────────
+
+model Document {
+  id              String          @id @default(uuid())
+  userId          String
+  user            User            @relation(fields: [userId], references: [id])
+  declarationId   String?
+  declaration     IrpfDeclaration? @relation("DeclarationDocuments", fields: [declarationId], references: [id])
+  companyId       String?
+  company         PjCompany?      @relation(fields: [companyId], references: [id])
+  category        DocumentCategory
+  originalName    String
+  s3Key           String          @unique
+  mimeType        String
+  fileSizeBytes   Int
+  ocrStatus       OcrStatus       @default(PENDING)
+  ocrData         Json?
+  expiresAt       DateTime?
+  uploadedAt      DateTime        @default(now())
+
+  @@map("documents")
+}
+
+enum DocumentCategory {
+  INCOME_STATEMENT    // Informe de Rendimentos
+  HEALTH_RECEIPT      // Recibo médico/odontológico
+  EDUCATION_RECEIPT   // Comprovante educação
+  INSS_STATEMENT      // Extrato INSS
+  BANK_STATEMENT      // Extrato bancário
+  REAL_ESTATE         // Transação imóvel
+  INVESTMENT          // Extrato corretora
+  DONATION_RECEIPT    // Recibo doação
+  OTHER
+}
+
+enum OcrStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+// ─────────────────────────────────────────────────────────
+// Billing / Cobrança
+// ─────────────────────────────────────────────────────────
+
+model Invoice {
+  id              String        @id @default(uuid())
+  tenantId        String
+  tenant          Tenant        @relation(fields: [tenantId], references: [id])
+  userId          String
+  user            User          @relation(fields: [userId], references: [id])
+  amount          Decimal       @db.Decimal(10, 2)
+  status          InvoiceStatus @default(PENDING)
+  stripePaymentIntentId String? @unique
+  mpPaymentId     String?       @unique
+  pixQrCode       String?
+  boletoUrl       String?
+  description     String
+  dueAt           DateTime?
+  paidAt          DateTime?
+  createdAt       DateTime      @default(now())
+
+  @@map("invoices")
+}
+
+enum InvoiceStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+// ─────────────────────────────────────────────────────────
+// Notificações
+// ─────────────────────────────────────────────────────────
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id])
+  type      NotificationType
+  title     String
+  body      String
+  isRead    Boolean          @default(false)
+  metadata  Json?
+  createdAt DateTime         @default(now())
+
+  @@map("notifications")
+}
+
+enum NotificationType {
+  DECLARATION_STATUS_CHANGED
+  DOCUMENT_REQUIRED
+  DEADLINE_REMINDER
+  PAYMENT_CONFIRMED
+  ACCOUNTANT_NOTE
+  SYSTEM
+}
+
+// ─────────────────────────────────────────────────────────
+// LGPD & Auditoria
+// ─────────────────────────────────────────────────────────
+
+model LgpdConsent {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id])
+  version    String   // ex: "1.2"
+  accepted   Boolean
+  ipAddress  String
+  userAgent  String?
+  acceptedAt DateTime @default(now())
+
+  @@map("lgpd_consents")
+}
+
+model DataRequest {
+  id          String          @id @default(uuid())
+  userId      String
+  user        User            @relation(fields: [userId], references: [id])
+  type        DataRequestType
+  status      DataRequestStatus @default(PENDING)
+  exportUrl   String?
+  requestedAt DateTime        @default(now())
+  completedAt DateTime?
+
+  @@map("data_requests")
+}
+
+enum DataRequestType {
+  EXPORT    // Portabilidade
+  DELETE    // Direito ao esquecimento
+}
+
+enum DataRequestStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id])
+  action     String   // ex: DECLARATION_APPROVED, USER_LOGIN
+  entity     String?  // ex: IrpfDeclaration
+  entityId   String?
+  ipAddress  String?
+  userAgent  String?
+  changes    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([userId, createdAt])
+  @@map("audit_logs")
+}
